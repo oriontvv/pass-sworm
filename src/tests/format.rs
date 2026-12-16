@@ -94,3 +94,77 @@ fn truncated_file_is_rejected() {
     assert!(unlock(&bytes[..10], "pw").is_err());
     assert!(unlock(&bytes[..HEADER_LEN], "pw").is_err());
 }
+
+#[test]
+fn change_password_switches_the_password_and_keeps_data_and_dek() {
+    let (_, opened) = create(sample_vault(), "old", fast_kdf()).unwrap();
+    let bytes = change_password(&opened, "new", fast_kdf()).unwrap();
+
+    assert!(unlock(&bytes, "old").is_err());
+    let reopened = unlock(&bytes, "new").unwrap();
+    assert_eq!(reopened.vault.visible().count(), 1);
+    // Same DEK: already synced ops and other devices stay compatible.
+    assert_eq!(reopened.dek.bytes(), opened.dek.bytes());
+}
+
+#[test]
+fn change_password_uses_fresh_salt_and_key_nonce() {
+    let (_, opened) = create(sample_vault(), "old", fast_kdf()).unwrap();
+    let bytes = change_password(&opened, "new", fast_kdf()).unwrap();
+    let header = Header::from_bytes(&bytes).unwrap();
+    assert_ne!(header.salt, opened.header.salt);
+    assert_ne!(header.key_nonce, opened.header.key_nonce);
+    assert_ne!(header.wrapped_dek, opened.header.wrapped_dek);
+}
+
+#[test]
+fn change_password_can_upgrade_kdf_params() {
+    let (_, opened) = create(sample_vault(), "old", fast_kdf()).unwrap();
+    let stronger = KdfParams {
+        m_cost_kib: 16 * 1024,
+        t_cost: 2,
+        p_cost: 1,
+    };
+    let bytes = change_password(&opened, "new", stronger).unwrap();
+    assert_eq!(unlock(&bytes, "new").unwrap().header.kdf, stronger);
+}
+
+#[test]
+fn change_password_rejects_invalid_kdf_params() {
+    let (_, opened) = create(sample_vault(), "old", fast_kdf()).unwrap();
+    let bad = KdfParams {
+        m_cost_kib: 1,
+        t_cost: 0,
+        p_cost: 0,
+    };
+    assert!(change_password(&opened, "new", bad).is_err());
+}
+
+/// Cheap deterministic stand-in for a fuzzer, so the property "arbitrary
+/// bytes never panic the parser" is checked on every `cargo test`.
+#[test]
+fn header_parser_never_panics_on_arbitrary_bytes() {
+    let (bytes, _) = create(sample_vault(), "pw", fast_kdf()).unwrap();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..2000 {
+        let mut input = bytes[..HEADER_LEN + 8].to_vec();
+        for _ in 0..=(next() % 4) {
+            let i = (next() as usize) % input.len();
+            input[i] = next() as u8;
+        }
+        input.truncate((next() as usize) % (input.len() + 1));
+        let _ = Header::from_bytes(&input);
+    }
+    // Fully random buffers of assorted lengths.
+    for len in [0, 1, 3, 4, 63, 64, 135, 136, 137, 512] {
+        let junk: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+        let _ = Header::from_bytes(&junk);
+        assert!(unlock(&junk, "pw").is_err());
+    }
+}

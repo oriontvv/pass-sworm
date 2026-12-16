@@ -74,6 +74,22 @@ avoid_ambiguous = true                          # no Il1O0o
 
 Existing vaults keep the KDF parameters stored in their header.
 
+## Changing the master password
+
+```console
+$ pass-sworm change-password
+Current master password:
+New master password:
+Repeat the new master password:
+```
+
+Only the wrapped data key is re-encrypted (with a fresh salt), so entries and sync with your other devices keep working; other devices keep using their own copy of the vault with the old password until you copy the new file over or change it there too. Options:
+
+- `--upgrade-kdf`: also switch to the Argon2id parameters from your config (default: keep the vault's current ones)
+- `--password-stdin`: read the current and the new password from the first two lines of stdin (scripts)
+
+Rotated backups (`<vault>.bak.N`) made before the change still open with the OLD password. Delete them if the old password may be compromised. The data key itself does not change, so someone who already has an old copy of the vault *and* its old password can still read data synced later: for a real compromise you need a new vault (key rotation is not implemented yet).
+
 ## Syncing devices
 
 Each installation has its own identity (a replica id and an iroh keypair) in `<vault>.device`. The public half of the keypair is the endpoint id, the only thing you copy between devices.
@@ -126,6 +142,7 @@ Every field of an entry carries its own timestamp. Edits to different fields on 
 - Sync peers must prove possession of the data key; a stranger who learns your endpoint id gets nothing.
 - Not protected against malware running as your user while the vault is unlocked.
 - The clipboard is a system resource: clipboard managers and cross-device clipboards may keep a copy.
+- Core dumps are disabled at startup (`RLIMIT_CORE=0`), and on Linux the process is marked non-dumpable (no `ptrace` attach, no `/proc/<pid>/mem`). Secrets are zeroized on drop. Memory is not `mlock`ed, so the OS may swap it out: use encrypted swap.
 - There is no per-device revocation yet.
 
 ## Development
@@ -133,6 +150,18 @@ Every field of an entry carries its own timestamp. Edits to different fields on 
 ```console
 $ cargo test
 $ cargo clippy --all-targets
+$ cargo deny check          # licenses, bans, sources, advisories
+$ cargo audit               # RustSec advisories
 ```
+
+Fuzzing (needs nightly and `cargo install cargo-fuzz`):
+
+```console
+$ cargo +nightly fuzz run header      # vault header parser
+$ cargo +nightly fuzz run wire_op     # sync envelope decoding
+$ cargo +nightly fuzz run unlock_short
+```
+
+A deterministic mutation test for the same inputs runs in plain `cargo test`.
 
 Unit tests live in a `tests.rs` file next to the module they test (for `src/crypto.rs`, in `src/crypto/tests.rs`). End-to-end tests are in `tests/`. Tests that bind an iroh endpoint need real network access; they skip themselves when it is blocked.

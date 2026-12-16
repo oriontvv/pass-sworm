@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
+use zeroize::Zeroizing;
 
 use pass_sworm::config::Config;
 use pass_sworm::device::DeviceIdentity;
@@ -38,6 +39,75 @@ enum Command {
     Sync(SyncArgs),
     /// Show this device's endpoint id and replica id.
     Devices,
+    /// Change the master password. Entries and sync keep working.
+    ChangePassword(ChangePasswordArgs),
+}
+
+#[derive(Debug, Args)]
+struct ChangePasswordArgs {
+    /// Also re-derive with the Argon2id parameters from the config file
+    /// (default: keep the parameters stored in the vault).
+    #[arg(long)]
+    upgrade_kdf: bool,
+
+    /// Read the current and the new master password from the first two lines
+    /// of stdin instead of prompting. Intended for scripts and tests.
+    #[arg(long)]
+    password_stdin: bool,
+}
+
+const MIN_PASSWORD_CHARS: usize = 8;
+
+/// Read a secret from the terminal, or from one line of stdin. The result is
+/// wiped on drop.
+fn read_secret(prompt: &str, from_stdin: bool) -> Result<Zeroizing<String>> {
+    if from_stdin {
+        let mut line = Zeroizing::new(String::new());
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("cannot read the password from stdin")?;
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        Ok(Zeroizing::new(trimmed))
+    } else {
+        Ok(Zeroizing::new(rpassword::prompt_password(prompt)?))
+    }
+}
+
+fn cmd_change_password(cfg: &Config, vault_path: &Path, args: ChangePasswordArgs) -> Result<()> {
+    let store = VaultStore::open(vault_path)?;
+    if !store.exists() {
+        bail!("no vault at {}", vault_path.display());
+    }
+
+    let current = read_secret("Current master password: ", args.password_stdin)?;
+    let opened = format::unlock(&store.read()?, &current)?;
+
+    let new = read_secret("New master password: ", args.password_stdin)?;
+    if new.chars().count() < MIN_PASSWORD_CHARS {
+        bail!("the new master password must be at least {MIN_PASSWORD_CHARS} characters");
+    }
+    if !args.password_stdin {
+        let confirm = read_secret("Repeat the new master password: ", false)?;
+        if *new != *confirm {
+            bail!("passwords do not match");
+        }
+    }
+
+    let kdf = if args.upgrade_kdf {
+        cfg.crypto.kdf_params()
+    } else {
+        opened.header.kdf
+    };
+    let sealed = format::change_password(&opened, &new, kdf)?;
+    // Verify before replacing the file: a bad write here would lock the user out.
+    format::unlock(&sealed, &new).context("self-check of the re-keyed vault failed")?;
+    store.write(&sealed, cfg.general.backups)?;
+    println!("master password changed");
+    println!(
+        "note: {}.bak.* files made before this change still open with the OLD password; delete them if the old one is compromised",
+        store.path().display()
+    );
+    Ok(())
 }
 
 #[derive(Debug, Args)]
@@ -69,6 +139,12 @@ struct SyncArgs {
 }
 
 fn main() -> Result<()> {
+    // Before anything secret is loaded: no core dumps, no ptrace attach.
+    let hardening = pass_sworm::hardening::harden_process();
+    if !hardening.core_dumps_disabled {
+        eprintln!("warning: could not disable core dumps for this process");
+    }
+
     let cli = Cli::parse();
     let cfg = Config::load(cli.config.as_deref())?;
     let vault_path = match cli.vault {
@@ -91,6 +167,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Sync(args) => cmd_sync(&cfg, &vault_path, args),
+        Command::ChangePassword(args) => cmd_change_password(&cfg, &vault_path, args),
     }
 }
 
@@ -116,15 +193,7 @@ fn cmd_sync(cfg: &Config, vault_path: &Path, args: SyncArgs) -> Result<()> {
     }
     let device = DeviceIdentity::load_or_create(vault_path)?;
 
-    let password = if args.password_stdin {
-        let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .context("cannot read the password from stdin")?;
-        line.trim_end_matches(['\r', '\n']).to_string()
-    } else {
-        rpassword::prompt_password("Master password: ")?
-    };
+    let password = read_secret("Master password: ", args.password_stdin)?;
     let opened = format::unlock(&store.read()?, &password)?;
     let mut vault = opened.vault;
 

@@ -3,12 +3,20 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Default)]
 pub struct Input {
     pub value: String,
     /// Byte offset of the cursor; always on a char boundary.
     cursor: usize,
+}
+
+/// Inputs hold master passwords and entry secrets: wipe them when dropped.
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
 }
 
 impl Input {
@@ -19,7 +27,7 @@ impl Input {
     }
 
     pub fn clear(&mut self) {
-        self.value.clear();
+        self.value.zeroize();
         self.cursor = 0;
     }
 

@@ -1,0 +1,39 @@
+[package]
+name = "pass-sworm-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ciborium = "0.2"
+
+[dependencies.pass-sworm]
+path = ".."
+
+# Keep the fuzz crate out of the main workspace (it needs nightly).
+[workspace]
+
+[[bin]]
+name = "header"
+path = "fuzz_targets/header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_op"
+path = "fuzz_targets/wire_op.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unlock_short"
+path = "fuzz_targets/unlock_short.rs"
+test = false
+doc = false
+bench = false

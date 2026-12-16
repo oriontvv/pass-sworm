@@ -195,6 +195,32 @@ pub fn unlock(bytes: &[u8], password: &str) -> Result<Opened> {
     Ok(Opened { vault, dek, header })
 }
 
+/// Re-wrap the DEK under a new master password and re-seal the vault.
+///
+/// A fresh salt and key nonce are generated, so the new header shares nothing
+/// with the old one. The DEK itself is unchanged: ops that are already synced
+/// and other devices' copies stay valid. `kdf` lets the caller also move the
+/// vault to stronger Argon2id parameters.
+pub fn change_password(opened: &Opened, new_password: &str, kdf: KdfParams) -> Result<Vec<u8>> {
+    kdf.validate()?;
+    let mut header = Header {
+        kdf,
+        salt: crypto::random_bytes(),
+        key_nonce: crypto::random_bytes(),
+        wrapped_dek: [0u8; WRAPPED_DEK_LEN],
+        body_nonce: crypto::random_bytes(),
+    };
+    let kek = crypto::derive_kek(new_password, &header.salt, kdf)?;
+    let wrapped = crypto::seal(
+        &kek,
+        &header.key_nonce,
+        &header.to_bytes()[..KEY_AAD_LEN],
+        opened.dek.bytes(),
+    )?;
+    header.wrapped_dek.copy_from_slice(&wrapped);
+    reseal(&opened.vault, &opened.dek, &header)
+}
+
 /// Re-encrypt the vault body with a fresh body nonce, leaving the wrapped DEK
 /// untouched. Called on every save; nonce reuse with the same key is the one
 /// thing a stream-based AEAD must never see.

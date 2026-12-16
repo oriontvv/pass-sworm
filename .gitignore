@@ -30,3 +30,9 @@ rustc-ice-*.txt
 **/*.psw
 **/*.psw\.*
 **/*.bak.*
+
+# cargo-fuzz
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/Cargo.lock

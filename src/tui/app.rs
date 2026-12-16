@@ -307,7 +307,7 @@ impl App {
             u.busy = true;
             u.error = None;
             create = u.create;
-            password = u.password.value.clone();
+            password = zeroize::Zeroizing::new(u.password.value.clone());
         }
 
         let path = self.store.path().to_path_buf();
