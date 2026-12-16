@@ -287,6 +287,11 @@ pub struct Vault {
     /// authorization yet (any holder of the DEK can sync).
     #[serde(default)]
     pub devices: Vec<DeviceRecord>,
+    /// Key epoch: how many times the data key has been rotated. Devices on
+    /// different epochs cannot sync, and the handshake says so instead of
+    /// reporting a baffling authentication failure.
+    #[serde(default)]
+    pub epoch: u32,
     #[serde(default)]
     pub entries: Vec<Entry>,
     #[serde(default)]
@@ -300,6 +305,7 @@ impl Vault {
         Self {
             schema: SCHEMA_VERSION,
             devices: Vec::new(),
+            epoch: 0,
             entries: Vec::new(),
             oplog: Vec::new(),
         }
@@ -395,13 +401,22 @@ impl Vault {
 
     fn apply_delete(&mut self, id: Uuid, op: &Op) -> bool {
         let Some(entry) = self.get_mut(id) else {
-            return false;
+            // The delete overtook the op that creates the entry. Keep a
+            // tombstone so the late upsert merges into a deleted entry instead
+            // of resurrecting it: delivery order must not matter.
+            let mut entry = new_entry(id, &EntryPatch::default(), op);
+            entry.tombstone = FieldVersion::new(true, op.hlc, op.replica);
+            self.entries.push(entry);
+            return true;
         };
-        if entry.tombstone.value || (op.hlc, op.replica) <= entry.tombstone.version() {
+        if (op.hlc, op.replica) <= entry.tombstone.version() {
             return false;
         }
+        // Even when already deleted, keep the newest delete's version so the
+        // stored state does not depend on which delete arrived first.
+        let newly_deleted = !entry.tombstone.value;
         entry.tombstone = FieldVersion::new(true, op.hlc, op.replica);
-        true
+        newly_deleted
     }
 
     /// Create an entry from a draft.
@@ -486,7 +501,9 @@ fn new_entry(id: Uuid, patch: &EntryPatch, op: &Op) -> Entry {
         FieldVersion {
             value,
             hlc: if present { op.hlc } else { Hlc::ZERO },
-            replica: op.replica,
+            // An untouched field has no author. A fixed id keeps the state
+            // independent of which op happened to create the entry.
+            replica: if present { op.replica } else { Uuid::nil() },
         }
     }
     Entry {
@@ -513,7 +530,7 @@ fn new_entry(id: Uuid, patch: &EntryPatch, op: &Op) -> Entry {
             patch.tags.is_some(),
             op,
         ),
-        tombstone: FieldVersion::new(false, Hlc::ZERO, op.replica),
+        tombstone: FieldVersion::new(false, Hlc::ZERO, Uuid::nil()),
         history: Vec::new(),
     }
 }
@@ -530,3 +547,7 @@ fn non_empty(s: &str) -> Option<String> {
 #[cfg(test)]
 #[path = "tests/model.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/model_props.rs"]
+mod props;

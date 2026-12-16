@@ -4,9 +4,9 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
 
-use crate::tui::app::{App, Editor, HistoryOverlay, Overlay, Screen};
+use crate::tui::app::{App, Editor, HistoryOverlay, Overlay, Screen, SyncOverlay, SyncPhase};
 use crate::tui::input::Input;
 use pass_sworm::timefmt::format_utc;
 
@@ -229,7 +229,7 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect) {
     let hints = if app.filter_editing {
         "type to filter · Enter/Esc finish"
     } else {
-        "y copy · e edit · c clone · d delete · a add · / filter · h history · Ctrl-L lock · ? help · q quit"
+        "y copy · e edit · c clone · d delete · a add · / filter · h history · s sync · Ctrl-L lock · ? help · q quit"
     };
     frame.render_widget(
         Paragraph::new(Span::styled(
@@ -260,9 +260,66 @@ fn draw_overlay(app: &App, frame: &mut Frame) {
             "y/Enter delete · n/Esc cancel",
         ),
         Some(Overlay::History(history)) => draw_history(app, frame, history),
+        Some(Overlay::Sync(sync)) => draw_sync(frame, sync),
         Some(Overlay::Help) => draw_help(frame),
         None => {}
     }
+}
+
+fn draw_sync(frame: &mut Frame, sync: &SyncOverlay) {
+    let area = centered_rect(72, 14, frame.area());
+    frame.render_widget(Clear, area);
+    let block = Block::default().borders(Borders::ALL).title(" sync ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut lines: Vec<Line> = Vec::new();
+    match &sync.phase {
+        SyncPhase::Prompt { error } => {
+            lines.push(Line::from(
+                "Endpoint id of the other device, or leave empty to",
+            ));
+            lines.push(Line::from("wait for it to connect to this one."));
+            lines.push(Line::from(""));
+            lines.push(field_line("Peer", &sync.input, false, true));
+            if let Some(error) = error {
+                lines.push(Line::from(Span::styled(
+                    error.clone(),
+                    Style::default().fg(Color::Red),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Enter start · Esc cancel · find the id with `pass-sworm devices`",
+                dim,
+            )));
+        }
+        SyncPhase::Running { listening, log } => {
+            let what = if *listening {
+                "listening for a peer..."
+            } else {
+                "connecting..."
+            };
+            lines.push(Line::from(Span::styled(
+                what,
+                Style::default().fg(Color::Yellow),
+            )));
+            lines.extend(log.iter().map(|l| Line::from(l.clone())));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled("Esc cancel", dim)));
+        }
+        SyncPhase::Done { message, ok } => {
+            let color = if *ok { Color::Green } else { Color::Red };
+            lines.push(Line::from(Span::styled(
+                message.clone(),
+                Style::default().fg(color),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled("Enter/Esc close", dim)));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn draw_editor(app: &App, frame: &mut Frame, editor: &Editor) {
@@ -369,7 +426,7 @@ fn draw_confirm(frame: &mut Frame, question: &str, hint: &str) {
 }
 
 fn draw_help(frame: &mut Frame) {
-    let area = centered_rect(56, 16, frame.area());
+    let area = centered_rect(56, 17, frame.area());
     frame.render_widget(Clear, area);
     let block = Block::default().borders(Borders::ALL).title(" keys ");
     let inner = block.inner(area);
@@ -385,6 +442,7 @@ fn draw_help(frame: &mut Frame) {
         ("d", "delete entry"),
         ("h", "view / restore history"),
         ("y", "copy password to clipboard"),
+        ("s", "sync with another device"),
         ("Ctrl-G", "generate password (in editor)"),
         ("Ctrl-L", "lock the vault"),
         ("?", "toggle this help"),

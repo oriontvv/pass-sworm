@@ -24,11 +24,18 @@ use pass_sworm::store::VaultStore;
 use crate::tui::input::Input;
 use crate::tui::view;
 
+mod sync;
+pub use sync::{SyncOverlay, SyncPhase, SyncResult};
+
 pub enum Msg {
     Tick,
     Key(KeyEvent),
     Unlocked(Result<Box<Opened>, String>),
     ClipboardExpired,
+    /// Progress line from a background sync.
+    SyncEvent(String),
+    /// A background sync finished (or failed).
+    SyncDone(Result<Box<SyncResult>, String>),
 }
 
 /// State that exists only while the vault is decrypted.
@@ -150,6 +157,7 @@ pub enum Overlay {
     Editor(Editor),
     ConfirmDelete { id: Uuid, name: String },
     History(HistoryOverlay),
+    Sync(SyncOverlay),
     Help,
 }
 
@@ -163,8 +171,12 @@ pub struct App {
     pub(crate) store: VaultStore,
     /// Local replica id; every op produced here is stamped with it.
     pub(crate) replica: Uuid,
+    /// This installation's identity; its iroh key is what peers dial.
+    device: DeviceIdentity,
     tx: UnboundedSender<Msg>,
     clock: HlcClock,
+    /// The background sync, if one is running.
+    sync_task: Option<tokio::task::JoinHandle<()>>,
 
     pub(crate) screen: Screen,
     pub(crate) unlocked: Option<Unlocked>,
@@ -196,8 +208,10 @@ impl App {
             cfg,
             store,
             replica: device.replica,
+            device,
             tx,
             clock: HlcClock::default(),
+            sync_task: None,
             screen: Screen::Unlock(UnlockScreen::new(create)),
             unlocked: None,
             overlay: None,
@@ -228,6 +242,8 @@ impl App {
             Msg::Key(key) => self.on_key(key),
             Msg::Unlocked(result) => self.on_unlocked(result),
             Msg::ClipboardExpired => self.on_clipboard_expired(),
+            Msg::SyncEvent(text) => self.on_sync_event(text),
+            Msg::SyncDone(result) => self.on_sync_done(result),
         }
     }
 
@@ -456,6 +472,7 @@ impl App {
             KeyCode::Char('c') => self.clone_selected(),
             KeyCode::Char('y') => self.copy_password(),
             KeyCode::Char('h') => self.open_history(),
+            KeyCode::Char('s') => self.open_sync(),
             KeyCode::Char('l') if ctrl => self.lock(),
             KeyCode::Esc => {
                 self.filter.clear();
@@ -576,6 +593,7 @@ impl App {
             Overlay::Editor(editor) => self.editor_key(editor, key),
             Overlay::ConfirmDelete { id, .. } => self.confirm_key(*id, key),
             Overlay::History(history) => self.history_key(history, key),
+            Overlay::Sync(sync) => self.sync_key(sync, key),
             Overlay::Help => !matches!(
                 key.code,
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?')
@@ -762,6 +780,8 @@ impl App {
     }
 
     fn lock(&mut self) {
+        // A running sync holds a copy of the vault: stop it with the lock.
+        self.cancel_sync();
         self.unlocked = None;
         self.overlay = None;
         self.selected = None;

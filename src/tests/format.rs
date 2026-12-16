@@ -140,6 +140,59 @@ fn change_password_rejects_invalid_kdf_params() {
     assert!(change_password(&opened, "new", bad).is_err());
 }
 
+#[test]
+fn rotate_key_replaces_the_dek_and_bumps_the_epoch() {
+    let (old_bytes, mut opened) = create(sample_vault(), "old", fast_kdf()).unwrap();
+    let old_dek = opened.dek.clone();
+    assert_eq!(opened.vault.epoch, 0);
+
+    let bytes = rotate_key(&mut opened, "new", fast_kdf()).unwrap();
+
+    assert_ne!(opened.dek.bytes(), old_dek.bytes());
+    assert_eq!(opened.vault.epoch, 1);
+    let reopened = unlock(&bytes, "new").unwrap();
+    assert_eq!(reopened.dek.bytes(), opened.dek.bytes());
+    assert_eq!(reopened.vault.epoch, 1);
+    assert_eq!(reopened.vault.visible().count(), 1);
+    // The old file is untouched and still opens with its own password.
+    assert!(unlock(&old_bytes, "old").is_ok());
+}
+
+#[test]
+fn rotated_vault_does_not_open_with_the_old_password() {
+    let (_, mut opened) = create(sample_vault(), "old", fast_kdf()).unwrap();
+    let bytes = rotate_key(&mut opened, "new", fast_kdf()).unwrap();
+    assert!(unlock(&bytes, "old").is_err());
+}
+
+#[test]
+fn old_dek_cannot_open_the_rotated_body() {
+    let (_, mut opened) = create(sample_vault(), "old", fast_kdf()).unwrap();
+    let old_dek = opened.dek.clone();
+    let bytes = rotate_key(&mut opened, "new", fast_kdf()).unwrap();
+
+    // A revoked device holds the old DEK. Even with it, the new file's body is
+    // sealed under a different key.
+    let (head, body) = bytes.split_at(HEADER_LEN);
+    let header = Header::from_bytes(head).unwrap();
+    let old_body_key = old_dek.derive(CTX_ENTRIES);
+    assert!(crypto::open(&old_body_key, &header.body_nonce, head, body).is_err());
+}
+
+#[test]
+fn failed_rotation_leaves_the_opened_vault_unchanged() {
+    let (_, mut opened) = create(sample_vault(), "old", fast_kdf()).unwrap();
+    let dek = opened.dek.clone();
+    let bad = KdfParams {
+        m_cost_kib: 1,
+        t_cost: 0,
+        p_cost: 0,
+    };
+    assert!(rotate_key(&mut opened, "new", bad).is_err());
+    assert_eq!(opened.dek.bytes(), dek.bytes());
+    assert_eq!(opened.vault.epoch, 0);
+}
+
 /// Cheap deterministic stand-in for a fuzzer, so the property "arbitrary
 /// bytes never panic the parser" is checked on every `cargo test`.
 #[test]

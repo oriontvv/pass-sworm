@@ -83,6 +83,58 @@ fn change_password_rekeys_the_vault_file() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+fn run_sub(vault: &Path, sub: &str, stdin: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pass-sworm"))
+        .arg("--vault")
+        .arg(vault)
+        .arg(sub)
+        .arg("--password-stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("cannot spawn pass-sworm");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn rotate_key_bumps_the_epoch_and_changes_the_dek() {
+    let dir = temp_dir();
+    let path = make_vault(&dir);
+    let before = format::unlock(&std::fs::read(&path).unwrap(), OLD).unwrap();
+
+    let out = run_sub(&path, "rotate-key", &format!("{OLD}\n{NEW}\n"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let after = format::unlock(&std::fs::read(&path).unwrap(), NEW).unwrap();
+    assert_eq!(after.vault.epoch, before.vault.epoch + 1);
+    assert_ne!(after.dek.bytes(), before.dek.bytes());
+    assert_eq!(after.vault.visible().count(), 1);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn rotate_key_refuses_to_reuse_the_current_password() {
+    let dir = temp_dir();
+    let path = make_vault(&dir);
+    let before = std::fs::read(&path).unwrap();
+
+    let out = run_sub(&path, "rotate-key", &format!("{OLD}\n{OLD}\n"));
+    assert!(!out.status.success());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn wrong_current_password_leaves_the_vault_untouched() {
     let dir = temp_dir();

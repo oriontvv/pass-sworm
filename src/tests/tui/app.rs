@@ -26,7 +26,7 @@ fn test_device() -> DeviceIdentity {
     }
 }
 
-fn unlocked_app() -> (App, std::path::PathBuf) {
+pub(crate) fn unlocked_app() -> (App, std::path::PathBuf) {
     let (store, dir) = temp_store("app");
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(fast_cfg(), store, test_device(), tx);

@@ -13,7 +13,8 @@ use pass_sworm::config::Config;
 use pass_sworm::device::DeviceIdentity;
 use pass_sworm::format;
 use pass_sworm::store::VaultStore;
-use pass_sworm::sync::{NetConfig, SyncNode};
+use pass_sworm::sync::{NetConfig, SyncEvent, SyncMode, sync_once};
+use pass_sworm::transfer;
 
 /// A TUI password manager with an encrypted vault.
 #[derive(Debug, Parser)]
@@ -41,6 +42,12 @@ enum Command {
     Devices,
     /// Change the master password. Entries and sync keep working.
     ChangePassword(ChangePasswordArgs),
+    /// Replace the data key to revoke all other devices (a lost or stolen one).
+    RotateKey(RotateKeyArgs),
+    /// Add entries from a CSV or JSON file (Chrome, LastPass, Bitwarden, ...).
+    Import(ImportArgs),
+    /// Write all entries to a plain-text CSV or JSON file.
+    Export(ExportArgs),
 }
 
 #[derive(Debug, Args)]
@@ -56,7 +63,201 @@ struct ChangePasswordArgs {
     password_stdin: bool,
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum TransferFormat {
+    /// Comma-separated values with a header row.
+    Csv,
+    /// pass-sworm JSON (import also accepts Bitwarden's unencrypted JSON).
+    Json,
+}
+
+#[derive(Debug, Args)]
+struct ImportArgs {
+    /// File to read. Chrome, Firefox, LastPass, 1Password, KeePass and
+    /// Bitwarden exports work (CSV columns are matched by name).
+    file: PathBuf,
+
+    /// File format (default: by extension, `.json` is JSON, anything else CSV).
+    #[arg(long, value_enum)]
+    format: Option<TransferFormat>,
+
+    /// Read the master password from the first line of stdin.
+    #[arg(long)]
+    password_stdin: bool,
+}
+
+#[derive(Debug, Args)]
+struct ExportArgs {
+    /// Write to this file (created with mode 0600). Default: standard output.
+    #[arg(long, short)]
+    output: Option<PathBuf>,
+
+    /// Overwrite the output file if it exists.
+    #[arg(long, requires = "output")]
+    force: bool,
+
+    #[arg(long, value_enum, default_value = "csv")]
+    format: TransferFormat,
+
+    /// Read the master password from the first line of stdin.
+    #[arg(long)]
+    password_stdin: bool,
+}
+
+fn cmd_import(cfg: &Config, vault_path: &Path, args: ImportArgs) -> Result<()> {
+    let format =
+        args.format
+            .unwrap_or_else(|| match args.file.extension().and_then(|e| e.to_str()) {
+                Some(ext) if ext.eq_ignore_ascii_case("json") => TransferFormat::Json,
+                _ => TransferFormat::Csv,
+            });
+    // Read and parse before asking for the password: a bad file fails fast.
+    let text = Zeroizing::new(
+        std::fs::read_to_string(&args.file)
+            .with_context(|| format!("cannot read {}", args.file.display()))?,
+    );
+    let mut parsed = match format {
+        TransferFormat::Csv => transfer::parse_csv(&text)?,
+        TransferFormat::Json => transfer::parse_json(&text)?,
+    };
+
+    let store = VaultStore::open(vault_path)?;
+    if !store.exists() {
+        parsed.wipe();
+        bail!(
+            "no vault at {}; run `pass-sworm` once to create it",
+            vault_path.display()
+        );
+    }
+    let device = DeviceIdentity::load_or_create(vault_path)?;
+    let password = read_secret("Master password: ", args.password_stdin)?;
+    let mut opened = format::unlock(&store.read()?, &password)?;
+
+    let report = transfer::import(
+        &mut opened.vault,
+        parsed,
+        &mut pass_sworm::model::HlcClock::default(),
+        device.replica,
+    );
+    if report.added > 0 {
+        let sealed = format::reseal(&opened.vault, &opened.dek, &opened.header)?;
+        store.write(&sealed, cfg.general.backups)?;
+    }
+    println!("import complete: {}", report.describe());
+    eprintln!(
+        "note: {} holds your passwords in plain text; delete it securely",
+        args.file.display()
+    );
+    Ok(())
+}
+
+fn cmd_export(vault_path: &Path, args: ExportArgs) -> Result<()> {
+    let store = VaultStore::open(vault_path)?;
+    if !store.exists() {
+        bail!("no vault at {}", vault_path.display());
+    }
+    let password = read_secret("Master password: ", args.password_stdin)?;
+    let opened = format::unlock(&store.read()?, &password)?;
+
+    let text = Zeroizing::new(match args.format {
+        TransferFormat::Csv => transfer::export_csv(&opened.vault)?,
+        TransferFormat::Json => transfer::export_json(&opened.vault)?,
+    });
+    match &args.output {
+        Some(path) => {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).mode(0o600);
+            if args.force {
+                options.create(true).truncate(true);
+            } else {
+                options.create_new(true);
+            }
+            let mut file = options.open(path).with_context(|| {
+                format!(
+                    "cannot create {} (use --force to overwrite)",
+                    path.display()
+                )
+            })?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            eprintln!(
+                "warning: {} holds your passwords in plain text; delete it securely",
+                path.display()
+            );
+        }
+        None => {
+            use std::io::Write as _;
+            std::io::stdout().write_all(text.as_bytes())?;
+            eprintln!("warning: the output above holds your passwords in plain text");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Args)]
+struct RotateKeyArgs {
+    /// Also re-derive with the Argon2id parameters from the config file
+    /// (default: keep the parameters stored in the vault).
+    #[arg(long)]
+    upgrade_kdf: bool,
+
+    /// Read the current and the new master password from the first two lines
+    /// of stdin instead of prompting. Intended for scripts and tests.
+    #[arg(long)]
+    password_stdin: bool,
+}
+
 const MIN_PASSWORD_CHARS: usize = 8;
+
+/// Ask for a new master password twice (or take it from stdin).
+fn read_new_password(from_stdin: bool) -> Result<Zeroizing<String>> {
+    let new = read_secret("New master password: ", from_stdin)?;
+    if new.chars().count() < MIN_PASSWORD_CHARS {
+        bail!("the new master password must be at least {MIN_PASSWORD_CHARS} characters");
+    }
+    if !from_stdin {
+        let confirm = read_secret("Repeat the new master password: ", false)?;
+        if *new != *confirm {
+            bail!("passwords do not match");
+        }
+    }
+    Ok(new)
+}
+
+/// Revoke every other device: replace the data key and re-key the vault.
+fn cmd_rotate_key(cfg: &Config, vault_path: &Path, args: RotateKeyArgs) -> Result<()> {
+    let store = VaultStore::open(vault_path)?;
+    if !store.exists() {
+        bail!("no vault at {}", vault_path.display());
+    }
+
+    let current = read_secret("Current master password: ", args.password_stdin)?;
+    let mut opened = format::unlock(&store.read()?, &current)?;
+    let new = read_new_password(args.password_stdin)?;
+    if *new == *current {
+        bail!("choose a master password different from the current one");
+    }
+
+    let kdf = if args.upgrade_kdf {
+        cfg.crypto.kdf_params()
+    } else {
+        opened.header.kdf
+    };
+    let sealed = format::rotate_key(&mut opened, &new, kdf)?;
+    format::unlock(&sealed, &new).context("self-check of the re-keyed vault failed")?;
+    store.write(&sealed, cfg.general.backups)?;
+
+    println!("data key rotated: now on key epoch {}", opened.vault.epoch);
+    println!("every other device is cut off until you copy this vault file to it");
+    println!(
+        "note: {}.bak.* files hold the previous key; delete them if they could leak",
+        store.path().display()
+    );
+    println!("note: secrets the revoked device already saw are still known to it: change them");
+    Ok(())
+}
 
 /// Read a secret from the terminal, or from one line of stdin. The result is
 /// wiped on drop.
@@ -82,16 +283,7 @@ fn cmd_change_password(cfg: &Config, vault_path: &Path, args: ChangePasswordArgs
     let current = read_secret("Current master password: ", args.password_stdin)?;
     let opened = format::unlock(&store.read()?, &current)?;
 
-    let new = read_secret("New master password: ", args.password_stdin)?;
-    if new.chars().count() < MIN_PASSWORD_CHARS {
-        bail!("the new master password must be at least {MIN_PASSWORD_CHARS} characters");
-    }
-    if !args.password_stdin {
-        let confirm = read_secret("Repeat the new master password: ", false)?;
-        if *new != *confirm {
-            bail!("passwords do not match");
-        }
-    }
+    let new = read_new_password(args.password_stdin)?;
 
     let kdf = if args.upgrade_kdf {
         cfg.crypto.kdf_params()
@@ -168,6 +360,9 @@ fn main() -> Result<()> {
         }
         Command::Sync(args) => cmd_sync(&cfg, &vault_path, args),
         Command::ChangePassword(args) => cmd_change_password(&cfg, &vault_path, args),
+        Command::RotateKey(args) => cmd_rotate_key(&cfg, &vault_path, args),
+        Command::Import(args) => cmd_import(&cfg, &vault_path, args),
+        Command::Export(args) => cmd_export(&vault_path, args),
     }
 }
 
@@ -207,30 +402,28 @@ fn cmd_sync(cfg: &Config, vault_path: &Path, args: SyncArgs) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let outcome = runtime.block_on(async {
-        let node = SyncNode::start(device.secret_key()?, &net).await?;
-        if !node.wait_online().await {
-            eprintln!(
+    let mode = match peer {
+        Some(peer) => SyncMode::Connect(peer),
+        None => SyncMode::Listen,
+    };
+    let outcome = runtime.block_on(sync_once(
+        device.secret_key()?,
+        &net,
+        mode,
+        &mut vault,
+        &opened.dek,
+        timeout,
+        |event| match event {
+            SyncEvent::RelayUnreachable => eprintln!(
                 "warning: relay is not reachable; only local-network peers can find this device"
-            );
-        }
-        let result = match peer {
-            Some(peer) => node.sync_with(peer, &mut vault, &opened.dek, timeout).await,
-            None => {
-                println!("endpoint id: {}", node.id());
-                println!(
-                    "on the other device run: pass-sworm sync --peer {}",
-                    node.id()
-                );
-                node.serve(&mut vault, &opened.dek, timeout, |event| {
-                    eprintln!("{event}")
-                })
-                .await
+            ),
+            SyncEvent::Listening(id) => {
+                println!("endpoint id: {id}");
+                println!("on the other device run: pass-sworm sync --peer {id}");
             }
-        };
-        node.close().await;
-        result
-    })?;
+            SyncEvent::Peer(message) => eprintln!("{message}"),
+        },
+    ))?;
 
     let sealed = format::reseal(&vault, &opened.dek, &opened.header)?;
     store.write(&sealed, cfg.general.backups)?;

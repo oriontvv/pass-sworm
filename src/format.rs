@@ -221,6 +221,47 @@ pub fn change_password(opened: &Opened, new_password: &str, kdf: KdfParams) -> R
     reseal(&opened.vault, &opened.dek, &header)
 }
 
+/// Replace the data key itself and re-key the vault under `new_password`.
+///
+/// This is what revokes a device: every other device keeps its old DEK, so it
+/// can no longer authenticate to peers on the new one, and the file it holds
+/// cannot be opened with the new header. Everything the revoked device already
+/// copied stays readable to it, so the caller should also rotate any secret
+/// that mattered.
+///
+/// `opened` is updated in place (new DEK, header and epoch) only on success.
+pub fn rotate_key(opened: &mut Opened, new_password: &str, kdf: KdfParams) -> Result<Vec<u8>> {
+    kdf.validate()?;
+    let dek = Key::random();
+    let mut vault = opened.vault.clone();
+    vault.epoch = vault
+        .epoch
+        .checked_add(1)
+        .context("vault: key epoch overflow")?;
+
+    let mut header = Header {
+        kdf,
+        salt: crypto::random_bytes(),
+        key_nonce: crypto::random_bytes(),
+        wrapped_dek: [0u8; WRAPPED_DEK_LEN],
+        body_nonce: crypto::random_bytes(),
+    };
+    let kek = crypto::derive_kek(new_password, &header.salt, kdf)?;
+    let wrapped = crypto::seal(
+        &kek,
+        &header.key_nonce,
+        &header.to_bytes()[..KEY_AAD_LEN],
+        dek.bytes(),
+    )?;
+    header.wrapped_dek.copy_from_slice(&wrapped);
+
+    let bytes = reseal(&vault, &dek, &header)?;
+    opened.vault = vault;
+    opened.dek = dek;
+    opened.header = header;
+    Ok(bytes)
+}
+
 /// Re-encrypt the vault body with a fresh body nonce, leaving the wrapped DEK
 /// untouched. Called on every save; nonce reuse with the same key is the one
 /// thing a stream-based AEAD must never see.

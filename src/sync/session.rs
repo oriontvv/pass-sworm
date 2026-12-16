@@ -48,6 +48,21 @@ struct Hello {
     version: u16,
     nonce: [u8; 32],
     mac: Option<[u8; 32]>,
+    /// Key epoch of the sender. Unauthenticated, so it is only used to give a
+    /// readable error; absent from peers that predate key rotation.
+    #[serde(default)]
+    epoch: u32,
+}
+
+fn check_epoch(ours: u32, theirs: u32) -> Result<()> {
+    if ours != theirs {
+        bail!(
+            "peer is on key epoch {theirs}, this vault is on epoch {ours}: the data key was \
+             rotated (a device was revoked) on one side. Copy the newer vault file to the \
+             device that is behind"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -73,12 +88,14 @@ where
             version: PROTOCOL_VERSION,
             nonce: nc,
             mac: None,
+            epoch: vault.epoch,
         },
     )
     .await?;
 
     let hello: Hello = recv_msg(r).await?;
     check_version(hello.version)?;
+    check_epoch(vault.epoch, hello.epoch)?;
     let ns = hello.nonce;
     let session = session_key(dek, &nc, &ns);
     let theirs = hello.mac.context("server sent no proof")?;
@@ -129,9 +146,11 @@ where
             version: PROTOCOL_VERSION,
             nonce: ns,
             mac: Some(mac(&session, b"server-auth", &nc, &ns)),
+            epoch: vault.epoch,
         },
     )
     .await?;
+    check_epoch(vault.epoch, hello.epoch)?;
 
     let proof: Proof = recv_msg(r).await?;
     if !same(&mac(&session, b"client-auth", &nc, &ns), &proof.mac) {
