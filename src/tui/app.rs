@@ -369,7 +369,12 @@ impl App {
                 if is_new {
                     self.persist("vault created");
                 } else {
-                    self.status = "unlocked".into();
+                    self.status = if pass_sworm::memlock::stats().failures > 0 {
+                        "unlocked (warning: the OS refused to pin key memory; it may be swapped out)"
+                            .into()
+                    } else {
+                        "unlocked".into()
+                    };
                 }
             }
             Err(message) => {

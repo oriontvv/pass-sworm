@@ -15,6 +15,7 @@ pub mod device;
 pub mod format;
 pub mod generator;
 pub mod hardening;
+pub mod memlock;
 pub mod model;
 pub mod store;
 pub mod sync;

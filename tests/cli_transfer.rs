@@ -50,6 +50,120 @@ fn run(vault: &Path, args: &[&str]) -> Output {
     child.wait_with_output().unwrap()
 }
 
+/// Like [`run`], but with explicit stdin (several lines of secrets).
+fn run_stdin(vault: &Path, args: &[&str], stdin: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pass-sworm"))
+        .arg("--vault")
+        .arg(vault)
+        .args(args)
+        .arg("--password-stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("cannot spawn pass-sworm");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// A small KeePass database, written with a cheap KDF so the test is fast.
+fn write_kdbx(path: &Path, key: keepass::DatabaseKey) {
+    use keepass::config::{DatabaseConfig, KdfConfig};
+    use keepass::db::fields;
+
+    let mut config = DatabaseConfig::default();
+    config.kdf_config = KdfConfig::Aes { rounds: 10 };
+    let mut db = keepass::Database::with_config(config);
+    db.root_mut().add_entry().edit(|e| {
+        e.set_unprotected(fields::TITLE, "from keepass");
+        e.set_unprotected(fields::USERNAME, "kim");
+        e.set_protected(fields::PASSWORD, "kp-secret");
+    });
+    let mut file = std::fs::File::create(path).unwrap();
+    db.save(&mut file, key).unwrap();
+}
+
+#[test]
+fn kdbx_import_with_a_password() {
+    let dir = temp_dir();
+    let vault = empty_vault(&dir);
+    let kdbx = dir.join("passwords.kdbx");
+    write_kdbx(&kdbx, keepass::DatabaseKey::new().with_password("kp-pass"));
+
+    let out = run_stdin(
+        &vault,
+        &["import", kdbx.to_str().unwrap()],
+        &format!("{PASSWORD}\nkp-pass\n"),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let imported = read_vault(&vault);
+    let entry = imported.visible().next().unwrap();
+    assert_eq!(entry.name.value, "from keepass");
+    assert_eq!(entry.password.value, "kp-secret");
+    // An encrypted source needs no "delete it securely" warning.
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("plain text"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn kdbx_import_with_a_wrong_password_leaves_the_vault_untouched() {
+    let dir = temp_dir();
+    let vault = empty_vault(&dir);
+    let before = std::fs::read(&vault).unwrap();
+    let kdbx = dir.join("passwords.kdbx");
+    write_kdbx(&kdbx, keepass::DatabaseKey::new().with_password("kp-pass"));
+
+    let out = run_stdin(
+        &vault,
+        &["import", kdbx.to_str().unwrap()],
+        &format!("{PASSWORD}\nnot-it\n"),
+    );
+    assert!(!out.status.success());
+    assert_eq!(std::fs::read(&vault).unwrap(), before);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn kdbx_import_with_a_key_file_only() {
+    let dir = temp_dir();
+    let vault = empty_vault(&dir);
+    let kdbx = dir.join("passwords.kdbx");
+    let keyfile = dir.join("db.key");
+    std::fs::write(&keyfile, b"key file bytes").unwrap();
+    let key = keepass::DatabaseKey::new()
+        .with_keyfile(&mut std::fs::File::open(&keyfile).unwrap())
+        .unwrap();
+    write_kdbx(&kdbx, key);
+
+    // Second line (the KeePass password) is empty: the key file is enough.
+    let out = run_stdin(
+        &vault,
+        &[
+            "import",
+            kdbx.to_str().unwrap(),
+            "--keyfile",
+            keyfile.to_str().unwrap(),
+        ],
+        &format!("{PASSWORD}\n\n"),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(read_vault(&vault).visible().count(), 1);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 fn read_vault(path: &Path) -> Vault {
     format::unlock(&std::fs::read(path).unwrap(), PASSWORD)
         .unwrap()

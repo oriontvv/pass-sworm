@@ -33,6 +33,8 @@ iroh-mainline-address-lookup = "0.6.1"
 rlimit = "0.12.0"
 csv = "1.4.0"
 serde_json = "1.0.157"
+region = "4.0.2"
+keepass = { version = "0.18.9", default-features = false }
 
 [profile.release]
 lto = "thin"
@@ -42,4 +44,5 @@ strip = true
 rustix = { version = "1.1.6", features = ["process"] }
 
 [dev-dependencies]
+keepass = { version = "0.18.9", default-features = false, features = ["save_kdbx4"] }
 proptest = "1.12.0"

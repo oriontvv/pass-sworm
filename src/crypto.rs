@@ -9,11 +9,12 @@
 //! Changing the master password only rewraps the DEK, so ops that are already
 //! synced (encrypted under a DEK-derived subkey) stay readable forever.
 
+use crate::memlock::LockedBytes;
 use anyhow::{Result, bail};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::Zeroize;
 
 pub const KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 24;
@@ -84,27 +85,36 @@ impl KdfParams {
     }
 }
 
-/// 32 bytes of secret material: zeroized on drop, never printed by Debug.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct Key([u8; KEY_LEN]);
+/// 32 bytes of secret material: kept out of swap where the OS allows it (see
+/// [`crate::memlock`]), zeroized on drop, never printed by Debug.
+#[derive(Clone)]
+pub struct Key(LockedBytes<KEY_LEN>);
 
 impl Key {
-    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
-        Self(bytes)
+    /// Takes ownership of `bytes` and wipes the caller's copy.
+    pub fn from_bytes(mut bytes: [u8; KEY_LEN]) -> Self {
+        let key = Self(LockedBytes::new(&bytes));
+        bytes.zeroize();
+        key
     }
 
     pub fn random() -> Self {
-        Self(random_bytes())
+        Self::from_bytes(random_bytes())
     }
 
     pub fn bytes(&self) -> &[u8; KEY_LEN] {
-        &self.0
+        self.0.as_array()
+    }
+
+    /// Whether the key's memory is pinned in RAM (best effort, see [`crate::memlock`]).
+    pub fn is_locked(&self) -> bool {
+        self.0.is_locked()
     }
 
     /// Derive a subkey for a single purpose. `blake3::derive_key` is a real
     /// KDF in derivation mode, so subkeys are independent of each other.
     pub fn derive(&self, context: &str) -> Key {
-        Key(blake3::derive_key(context, &self.0))
+        Key::from_bytes(blake3::derive_key(context, self.bytes()))
     }
 }
 
@@ -124,7 +134,7 @@ pub fn derive_session_key(dek: &Key, context: &str, parts: &[&[u8]]) -> Key {
     for part in parts {
         hasher.update(part);
     }
-    Key(*hasher.finalize().as_bytes())
+    Key::from_bytes(*hasher.finalize().as_bytes())
 }
 
 /// Keyed MAC over a sequence of byte strings.
@@ -144,7 +154,7 @@ pub fn derive_kek(password: &str, salt: &[u8; SALT_LEN], params: KdfParams) -> R
     argon2
         .hash_password_into(password.as_bytes(), salt, &mut out)
         .map_err(|e| anyhow::anyhow!("kdf: argon2id failed: {e}"))?;
-    Ok(Key(out))
+    Ok(Key::from_bytes(out))
 }
 
 pub fn seal(key: &Key, nonce: &[u8; NONCE_LEN], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {

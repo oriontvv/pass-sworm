@@ -11,10 +11,10 @@ A terminal password manager written in Rust. The vault is a single encrypted fil
 - Vault encrypted with your master password (Argon2id + XChaCha20-Poly1305)
 - Auto-lock after inactivity
 - Peer-to-peer sync with per-field conflict resolution, from the TUI (`s`) or the command line
-- Import from and export to CSV/JSON (Chrome, Firefox, LastPass, 1Password, KeePass, Bitwarden)
+- Import from KeePass databases (`.kdbx`) and CSV/JSON (Chrome, Firefox, LastPass, 1Password, Bitwarden); export to CSV/JSON
 - Change the master password without re-encrypting synced data
 - Revoke a lost device by rotating the data key
-- Hardened process: no core dumps, secrets zeroized on drop
+- Hardened process: no core dumps, encryption keys pinned out of swap (`mlock`), secrets zeroized on drop
 
 ## Build
 
@@ -42,7 +42,7 @@ On first run you are asked to choose a master password (at least 8 characters). 
 | `devices` | show this device's endpoint id and replica id |
 | `change-password` | change the master password |
 | `rotate-key` | replace the data key to revoke other devices |
-| `import <file>` | add entries from CSV or JSON |
+| `import <file>` | add entries from a KeePass `.kdbx`, CSV or JSON file |
 | `export` | write all entries to plain-text CSV or JSON |
 
 Every command accepts `--vault <file>` and `--config <file>`; the ones that read the vault also take `--password-stdin` for scripts. Run `pass-sworm <command> --help` for the details.
@@ -117,9 +117,20 @@ import complete: 212 added, 3 duplicates ignored, 1 skipped
 $ pass-sworm export --format json --output backup.json
 ```
 
-- **Import** reads CSV or JSON (format by extension, or `--format csv|json`). CSV columns are matched by header name, case-insensitively, so exports from Chrome, Firefox, LastPass, 1Password, KeePass and Bitwarden (CSV) need no conversion. JSON may be this program's own export or Bitwarden's *unencrypted* export (logins and secure notes; cards and identities are skipped, folders become tags). Entries identical in name, username, URL and password to an existing one are ignored, so re-importing is safe. Imported entries are ordinary ops and sync like any other.
+- **Import** reads KeePass, CSV or JSON (format by extension, or `--format kdbx|csv|json`). CSV columns are matched by header name, case-insensitively, so exports from Chrome, Firefox, LastPass, 1Password, KeePass and Bitwarden (CSV) need no conversion. JSON may be this program's own export or Bitwarden's *unencrypted* export (logins and secure notes; cards and identities are skipped, folders become tags). Entries identical in name, username, URL and password to an existing one are ignored, so re-importing is safe. Imported entries are ordinary ops and sync like any other.
 - **Export** writes **plain text**. With `--output` the file is created with mode `0600` and an existing file is not overwritten unless you pass `--force`; without it the data goes to standard output. Delete the file securely when you are done.
-- KeePass `.kdbx` and encrypted exports are not read directly: export them as CSV/unencrypted JSON first.
+- **KeePass databases** (`.kdbx`, KDBX 3 and 4) are read directly, no export step and no plain-text file:
+
+  ```console
+  $ pass-sworm import passwords.kdbx
+  Master password:
+  KeePass database password:
+  import complete: 148 added, 0 duplicates ignored, 0 skipped
+  $ pass-sworm import passwords.kdbx --keyfile db.key     # key file, with or without a password
+  ```
+
+  With `--password-stdin` the first line is the vault's master password and the second the KeePass password (empty if only a key file is used). Title, user name, password, URL and notes map to the matching fields; the group path becomes a tag (`Internet/Shopping`, the root group is left out) next to the entry's own tags. Custom fields and the TOTP seed have no counterpart yet and are appended to the notes as `name: value` lines, so nothing is lost. The recycle bin, entry history and attachments are not imported. Hardware-key (challenge-response) databases are not supported.
+- Encrypted Bitwarden exports are not read: export them unencrypted first.
 
 ## Syncing devices
 
@@ -200,7 +211,8 @@ Every field of an entry carries its own timestamp. Edits to different fields on 
 - The vault carries a *key epoch*, sent in the sync handshake. It is unauthenticated and only used to explain why two devices cannot sync; it grants nothing.
 - Not protected against malware running as your user while the vault is unlocked.
 - The clipboard is a system resource: clipboard managers and cross-device clipboards may keep a copy.
-- Core dumps are disabled at startup (`RLIMIT_CORE=0`), and on Linux the process is marked non-dumpable (no `ptrace` attach, no `/proc/<pid>/mem`). Secrets are zeroized on drop. Memory is not `mlock`ed, so the OS may swap it out: use encrypted swap.
+- Core dumps are disabled at startup (`RLIMIT_CORE=0`), and on Linux the process is marked non-dumpable (no `ptrace` attach, no `/proc/<pid>/mem`). Secrets are zeroized on drop.
+- The data key, the keys derived from it and the key-encryption key are kept in `mlock`ed memory, so the OS does not write them to swap. This is best effort: if the system refuses (a small `RLIMIT_MEMLOCK`), the program keeps working and the TUI shows a warning on unlock. Entry passwords are **not** pinned: they are zeroized when dropped, but while the vault is unlocked they can still be swapped out, so use encrypted swap (macOS does by default).
 - A lost device is revoked by rotating the data key (see above). It still knows everything it had before.
 
 ## Development

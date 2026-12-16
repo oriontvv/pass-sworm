@@ -20,6 +20,9 @@ use zeroize::Zeroize;
 
 use crate::model::{Draft, HlcClock, Vault};
 
+pub mod kdbx;
+pub use kdbx::{KdbxCredentials, parse_kdbx};
+
 /// Aliases for each logical column, matched against lowercased header cells.
 const NAME_COLUMNS: &[&str] = &["name", "title", "account", "account name", "site"];
 const USERNAME_COLUMNS: &[&str] = &[

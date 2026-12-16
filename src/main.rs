@@ -44,7 +44,7 @@ enum Command {
     ChangePassword(ChangePasswordArgs),
     /// Replace the data key to revoke all other devices (a lost or stolen one).
     RotateKey(RotateKeyArgs),
-    /// Add entries from a CSV or JSON file (Chrome, LastPass, Bitwarden, ...).
+    /// Add entries from a KeePass .kdbx, CSV or JSON file (Chrome, LastPass, Bitwarden, ...).
     Import(ImportArgs),
     /// Write all entries to a plain-text CSV or JSON file.
     Export(ExportArgs),
@@ -73,17 +73,44 @@ enum TransferFormat {
 
 #[derive(Debug, Args)]
 struct ImportArgs {
-    /// File to read. Chrome, Firefox, LastPass, 1Password, KeePass and
-    /// Bitwarden exports work (CSV columns are matched by name).
+    /// File to read: a KeePass .kdbx database, or a CSV/JSON export from
+    /// Chrome, Firefox, LastPass, 1Password or Bitwarden (CSV columns are
+    /// matched by name).
     file: PathBuf,
 
-    /// File format (default: by extension, `.json` is JSON, anything else CSV).
+    /// File format (default: by extension; `.kdbx` is KeePass, `.json` is
+    /// JSON, anything else CSV).
     #[arg(long, value_enum)]
-    format: Option<TransferFormat>,
+    format: Option<ImportFormat>,
 
-    /// Read the master password from the first line of stdin.
+    /// Key file of a KeePass database (alone or together with its password).
+    #[arg(long)]
+    keyfile: Option<PathBuf>,
+
+    /// Read the master password from the first line of stdin and, for a
+    /// KeePass database, its password from the second.
     #[arg(long)]
     password_stdin: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ImportFormat {
+    /// Comma-separated values with a header row.
+    Csv,
+    /// pass-sworm JSON or Bitwarden's unencrypted JSON.
+    Json,
+    /// KeePass 2.x database (KDBX 3 and 4).
+    Kdbx,
+}
+
+impl ImportFormat {
+    fn detect(path: &Path) -> Self {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("kdbx") => Self::Kdbx,
+            Some(ext) if ext.eq_ignore_ascii_case("json") => Self::Json,
+            _ => Self::Csv,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -105,33 +132,70 @@ struct ExportArgs {
 }
 
 fn cmd_import(cfg: &Config, vault_path: &Path, args: ImportArgs) -> Result<()> {
-    let format =
-        args.format
-            .unwrap_or_else(|| match args.file.extension().and_then(|e| e.to_str()) {
-                Some(ext) if ext.eq_ignore_ascii_case("json") => TransferFormat::Json,
-                _ => TransferFormat::Csv,
-            });
-    // Read and parse before asking for the password: a bad file fails fast.
-    let text = Zeroizing::new(
-        std::fs::read_to_string(&args.file)
-            .with_context(|| format!("cannot read {}", args.file.display()))?,
-    );
-    let mut parsed = match format {
-        TransferFormat::Csv => transfer::parse_csv(&text)?,
-        TransferFormat::Json => transfer::parse_json(&text)?,
+    let format = args
+        .format
+        .unwrap_or_else(|| ImportFormat::detect(&args.file));
+    let read_bytes = |path: &Path| {
+        std::fs::read(path)
+            .map(Zeroizing::new)
+            .with_context(|| format!("cannot read {}", path.display()))
     };
 
     let store = VaultStore::open(vault_path)?;
     if !store.exists() {
-        parsed.wipe();
         bail!(
             "no vault at {}; run `pass-sworm` once to create it",
             vault_path.display()
         );
     }
     let device = DeviceIdentity::load_or_create(vault_path)?;
-    let password = read_secret("Master password: ", args.password_stdin)?;
-    let mut opened = format::unlock(&store.read()?, &password)?;
+
+    // Plain files are parsed before any prompt, so a bad file fails fast. A
+    // KeePass database needs its password first, and with `--password-stdin`
+    // the vault's master password is the first line, KeePass's the second.
+    let (mut parsed, master) = match format {
+        ImportFormat::Csv | ImportFormat::Json => {
+            let bytes = read_bytes(&args.file)?;
+            let text = std::str::from_utf8(&bytes)
+                .with_context(|| format!("{} is not valid UTF-8 text", args.file.display()))?;
+            let parsed = if format == ImportFormat::Csv {
+                transfer::parse_csv(text)?
+            } else {
+                transfer::parse_json(text)?
+            };
+            (parsed, None)
+        }
+        ImportFormat::Kdbx => {
+            let data = read_bytes(&args.file)?;
+            let keyfile = args.keyfile.as_deref().map(read_bytes).transpose()?;
+            let master = read_secret("Master password: ", args.password_stdin)?;
+            let prompt = if keyfile.is_some() {
+                "KeePass password (empty if the key file is enough): "
+            } else {
+                "KeePass database password: "
+            };
+            let kdbx_password = read_secret(prompt, args.password_stdin)?;
+            let parsed = transfer::parse_kdbx(
+                &data,
+                &transfer::KdbxCredentials {
+                    password: Some(&kdbx_password),
+                    keyfile: keyfile.as_deref().map(Vec::as_slice),
+                },
+            )?;
+            (parsed, Some(master))
+        }
+    };
+    let password = match master {
+        Some(master) => master,
+        None => read_secret("Master password: ", args.password_stdin)?,
+    };
+    let mut opened = match format::unlock(&store.read()?, &password) {
+        Ok(opened) => opened,
+        Err(e) => {
+            parsed.wipe();
+            return Err(e);
+        }
+    };
 
     let report = transfer::import(
         &mut opened.vault,
@@ -144,10 +208,12 @@ fn cmd_import(cfg: &Config, vault_path: &Path, args: ImportArgs) -> Result<()> {
         store.write(&sealed, cfg.general.backups)?;
     }
     println!("import complete: {}", report.describe());
-    eprintln!(
-        "note: {} holds your passwords in plain text; delete it securely",
-        args.file.display()
-    );
+    if format != ImportFormat::Kdbx {
+        eprintln!(
+            "note: {} holds your passwords in plain text; delete it securely",
+            args.file.display()
+        );
+    }
     Ok(())
 }
 
